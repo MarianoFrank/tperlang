@@ -1,43 +1,58 @@
 # Base de datos NoSQL replicada en memoria (Erlang)
 
-Almacenamiento clave-valor replicado en memoria inspirado en Dynamo y Cassandra. Cada dato guarda su valor y un `timestamp`, con soporte para borrado lógico (*tombstones*) y tres niveles de consistencia (`one`, `quorum`, `all`).
+Base de datos clave-valor en memoria con `N` réplicas, resolución por `timestamp`, borrado lógico y tres niveles de consistencia (`one`, `quorum`, `all`).
 
 ## Cómo funciona
 
 ![Diagrama de procesos — put con consistencia quorum](diagrama.jpeg)
 
-1. **Inicio (`base_de_datos:start/2`)**: crea `N` procesos réplica registrados como `<nombre>-1` … `<nombre>-N`. Cada réplica conoce los nombres de las demás (*peers*) y mantiene su propio diccionario en memoria (`map`).
-2. **Coordinación sin bloqueos (`replica.erl`)**: cuando un cliente envía una operación (`put`, `'rem'` o `get`) a una réplica coordinadora, esta:
-   - Aplica la operación en su diccionario local.
-   - Reenvía `{replicar, Op, Recolector}` al resto de las réplicas vivas.
-   - Vuelve de inmediato a atender nuevos mensajes, evitando bloqueos y *deadlocks* incluso si hay operaciones `all` pendientes entre distintas réplicas.
-3. **Proceso Recolector efímero**:
-   - Si la consistencia es **`one`**, responde al cliente enseguida con el resultado local.
-   - Si es **`quorum`** (`N div 2 + 1` respuestas) o **`all`** (`N` respuestas), crea un proceso **Recolector** por pedido que espera solo los `ack` faltantes, elige la respuesta con **mayor timestamp** y la devuelve al cliente usando un `Ref` único. Los `ack` tardíos que lleguen después se descartan automáticamente cuando el recolector termina.
-4. **Resolución por timestamp**:
-   - Un `put` o `'rem'` solo sobrescribe si el `timestamp` recibido es estrictamente mayor al almacenado.
-   - Al eliminar una clave (`'rem'`), se conserva una marca `{eliminado, Ts}` para rechazar escrituras viejas con `timestamp` menor y devolver `{ko, Ts}` en lecturas posteriores.
+1. `base_de_datos:start(Nombre, N)` crea `N` réplicas registradas como `<nombre>-1` … `<nombre>-N`.
+2. La réplica que recibe el pedido actúa como **coordinadora**: aplica la operación en su `map` local, reenvía `{replicar, Op, Recolector}` a las demás y sigue atendiendo pedidos sin bloquearse (sin *deadlocks*).
+3. Si la consistencia es **`one`**, responde enseguida. Si es **`quorum`** (`N div 2 + 1`) o **`all`** (`N`), un proceso efímero **Recolector** junta los `ack` faltantes, elige la respuesta de **mayor `timestamp`** y responde al cliente con `{Ref, Respuesta}`.
+4. Un `put` o `'rem'` solo pisa un dato si su `timestamp` es estrictamente mayor. Al borrar (`'rem'`), queda la marca `{eliminado, Ts}` para ignorar escrituras más viejas.
 
-## Archivos principales
+## Cómo usarla como cliente
 
-- `base_de_datos.erl`: inicio (`start/2`) y detención (`stop/0`) del clúster de réplicas.
-- `replica.erl`: lógica de cada réplica, replicación, recolector y operaciones `put/5`, `'rem'/4`, `get/3`.
-- `db_tests.erl`: pruebas unitarias de ciclo de vida, timestamps, consistencias y concurrencia sin *deadlocks*.
-- `diagrama.jpeg`: diagrama del flujo de mensajes para un `put` con consistencia `quorum`.
+### 1. Usando las funciones de `base_de_datos` y `replica`
 
-## Compilación y pruebas
+```erlang
+% 1. Iniciar 5 réplicas ('db-1' .. 'db-5')
+base_de_datos:start(db, 5).
+
+% 2. Escribir, leer y borrar eligiendo consistencia (one | quorum | all) y coordinadora
+replica:put(clave, "hola", 1, quorum, 'db-1').   % -> ok | ko
+replica:get(clave, all, 'db-3').                 % -> {ok, "hola", 1} | {ko, Ts} | notfound
+replica:'rem'(clave, 2, quorum, 'db-2').         % -> ok | ko | notfound
+
+% 3. Detener todas las réplicas
+base_de_datos:stop().
+```
+
+> Nota: `rem` es palabra reservada en Erlang, por eso se llama como `replica:'rem'/4`.
+
+### 2. Enviando mensajes directo a una réplica
+
+Si un proceso cliente quiere hablar directo con una réplica por mensajes (sin usar `replica:put/get/'rem'`), debe enviar una tupla con un `Ref = make_ref()` y esperar `{Ref, Respuesta}`:
+
+```erlang
+Ref = make_ref(),
+'db-1' ! {cliente, Op, Consistencia, self(), Ref},
+receive
+    {Ref, Respuesta} -> Respuesta
+end.
+```
+
+- `Op` posibles:
+  - `{put, Clave, Valor, Ts}` -> responde `ok` o `ko`
+  - `{eliminar, Clave, Ts}` -> responde `ok`, `ko` o `notfound`
+  - `{get, Clave}` -> responde `{ok, Valor, Ts}`, `{ko, Ts}` o `notfound`
+- `Consistencia` posibles: `one`, `quorum` o `all`.
+
+## Compilar y correr pruebas
 
 ```sh
 erlc base_de_datos.erl replica.erl db_tests.erl
 erl -noshell -s db_tests run -s init stop
 ```
 
-Ejemplo rápido en consola (`erl`):
-
-```erlang
-base_de_datos:start(db, 5).
-replica:put(clave, "hola", 1, quorum, 'db-1').
-replica:get(clave, all, 'db-3').
-replica:'rem'(clave, 2, quorum, 'db-2').
-base_de_datos:stop().
-```
+Archivos del proyecto: `base_de_datos.erl`, `replica.erl`, `db_tests.erl` y `diagrama.jpeg`.
