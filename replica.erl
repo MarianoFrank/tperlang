@@ -75,6 +75,10 @@ recolectar(Faltan, Mejor, Cliente, Ref) ->
     receive
         {ack, Res, Ts} ->
             recolectar(Faltan - 1, mayor(Mejor, {Res, Ts}), Cliente, Ref)
+    after 5000 ->
+        % Si alguna replica se cayo y nunca llego el ack, corta la espera
+        % para que no quede colgado ni el recolector ni el cliente.
+        Cliente ! {Ref, timeout}
     end.
 
 % Reenvia el mensaje de replicacion a los pares que sigan activos
