@@ -9,7 +9,7 @@ Almacenamiento clave-valor replicado en memoria inspirado en Dynamo y Cassandra.
 1. **Inicio (`base_de_datos:start/2`)**: crea `N` procesos réplica registrados como `<nombre>-1` … `<nombre>-N`. Cada réplica conoce los nombres de las demás (*peers*) y mantiene su propio diccionario en memoria (`map`).
 2. **Coordinación sin bloqueos (`replica.erl`)**: cuando un cliente envía una operación (`put`, `'rem'` o `get`) a una réplica coordinadora, esta:
    - Aplica la operación en su diccionario local.
-   - Reenvía `{replicar, Op, ColPid}` al resto de las réplicas vivas.
+   - Reenvía `{replicar, Op, Recolector}` al resto de las réplicas vivas.
    - Vuelve de inmediato a atender nuevos mensajes, evitando bloqueos y *deadlocks* incluso si hay operaciones `all` pendientes entre distintas réplicas.
 3. **Proceso Recolector efímero**:
    - Si la consistencia es **`one`**, responde al cliente enseguida con el resultado local.

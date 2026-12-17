@@ -1,151 +1,136 @@
 -module(replica).
 -export([start/2, stop/1, put/5, 'rem'/4, get/3]).
 
-start(Nombre, Peers) ->
-    case whereis(Nombre) of
-        undefined ->
-            Pid = spawn(fun() -> loop(Nombre, #{}, Peers) end),
-            register(Nombre, Pid),
-            Pid;
-        _ ->
-            error(already_started)
-    end.
+% Inicia y registra una replica con su diccionario vacio y la lista de pares
+start(Nombre, Pares) ->
+    Pid = spawn(fun() -> loop(Nombre, #{}, Pares) end),
+    register(Nombre, Pid),
+    Pid.
 
+% Detiene la replica si esta corriendo; si no existe, no tiene efecto
 stop(Nombre) ->
     case whereis(Nombre) of
         undefined ->
             ok;
         Pid ->
-            Ref = make_ref(),
-            Pid ! {stop, self(), Ref},
-            receive
-                {Ref, ok} -> ok
-            after 5000 ->
-                ok
-            end
+            Pid ! {stop, self()},
+            receive ok -> ok end
     end.
 
+% Inserta o actualiza una clave segun su timestamp y nivel de consistencia
 put(Clave, Valor, Ts, Consistencia, Coordinadora) ->
-    enviar_pedido(Coordinadora, {put, Clave, Valor, Ts}, Consistencia).
+    pedir(Coordinadora, {put, Clave, Valor, Ts}, Consistencia).
 
+% Elimina logicamente una clave segun su timestamp y nivel de consistencia
 'rem'(Clave, Ts, Consistencia, Coordinadora) ->
-    enviar_pedido(Coordinadora, {eliminar, Clave, Ts}, Consistencia).
+    pedir(Coordinadora, {eliminar, Clave, Ts}, Consistencia).
 
+% Recupera el valor y timestamp de una clave segun el nivel de consistencia
 get(Clave, Consistencia, Coordinadora) ->
-    enviar_pedido(Coordinadora, {get, Clave}, Consistencia).
+    pedir(Coordinadora, {get, Clave}, Consistencia).
 
-enviar_pedido(Coordinadora, Op, Consistencia) ->
+% Envia un pedido a la replica coordinadora y espera la respuesta identificada con Ref
+pedir(Coordinadora, Op, Consistencia) ->
     Ref = make_ref(),
     Coordinadora ! {cliente, Op, Consistencia, self(), Ref},
     receive
         {Ref, Respuesta} -> Respuesta
     end.
 
-loop(Nombre, Dict, Peers) ->
+% Bucle principal de cada replica; atiende pedidos sin bloquearse esperando acks
+loop(Nombre, Dic, Pares) ->
     receive
-        {cliente, Op, Consistencia, ClientePid, Ref} ->
-            {ResLocal, NewDict} = aplicar_op(Op, Dict),
-            Necesarias = requeridas(Consistencia, length(Peers) + 1),
+        {cliente, Op, Consistencia, Cliente, Ref} ->
+            {ResLocal, TsLocal, NuevoDic} = aplicar(Op, Dic),
+            Necesarias = requeridas(Consistencia, length(Pares) + 1),
             if
                 Necesarias == 1 ->
-                    ClientePid ! {Ref, formatear_respuesta(ResLocal)},
-                    difundir(Peers, {replicar, Op, none});
+                    Cliente ! {Ref, ResLocal},
+                    difundir(Pares, {replicar, Op, none});
                 true ->
-                    % Un proceso efimero junta los acks para no bloquear la replica coordinadora.
-                    ColPid = spawn(fun() ->
-                        recolectar(Necesarias - 1, [ResLocal], ClientePid, Ref)
+                    Recolector = spawn(fun() ->
+                        recolectar(Necesarias - 1, {ResLocal, TsLocal}, Cliente, Ref)
                     end),
-                    difundir(Peers, {replicar, Op, ColPid})
+                    difundir(Pares, {replicar, Op, Recolector})
             end,
-            loop(Nombre, NewDict, Peers);
+            loop(Nombre, NuevoDic, Pares);
 
-        {replicar, Op, ColPid} ->
-            {Res, NewDict} = aplicar_op(Op, Dict),
+        {replicar, Op, Recolector} ->
+            {Res, Ts, NuevoDic} = aplicar(Op, Dic),
             if
-                ColPid =/= none -> ColPid ! {ack, Res};
+                Recolector =/= none -> Recolector ! {ack, Res, Ts};
                 true -> ok
             end,
-            loop(Nombre, NewDict, Peers);
+            loop(Nombre, NuevoDic, Pares);
 
-        {stop, From, Ref} ->
-            catch unregister(Nombre),
-            From ! {Ref, ok}
+        {stop, Cliente} ->
+            unregister(Nombre),
+            Cliente ! ok
     end.
 
-recolectar(0, Resultados, ClientePid, Ref) ->
-    Mejor = elegir_mejor(Resultados),
-    ClientePid ! {Ref, formatear_respuesta(Mejor)};
-recolectar(Faltan, Resultados, ClientePid, Ref) ->
+% Proceso efimero que junta los acks necesarios y devuelve la respuesta de mayor timestamp
+recolectar(0, {MejorRes, _MejorTs}, Cliente, Ref) ->
+    Cliente ! {Ref, MejorRes};
+recolectar(Faltan, Mejor, Cliente, Ref) ->
     receive
-        {ack, Res} ->
-            recolectar(Faltan - 1, [Res | Resultados], ClientePid, Ref)
+        {ack, Res, Ts} ->
+            recolectar(Faltan - 1, mayor(Mejor, {Res, Ts}), Cliente, Ref)
     end.
 
-difundir(Peers, Msg) ->
-    lists:foreach(fun(Peer) ->
-        case whereis(Peer) of
+% Reenvia el mensaje de replicacion a los pares que sigan activos
+difundir(Pares, Msg) ->
+    lists:foreach(fun(Par) ->
+        case whereis(Par) of
             undefined -> ok;
             Pid -> Pid ! Msg
         end
-    end, Peers).
+    end, Pares).
 
+% Calcula cuantas respuestas requiere cada nivel de consistencia
 requeridas(one, _Total) -> 1;
 requeridas(quorum, Total) -> (Total div 2) + 1;
 requeridas(all, Total) -> Total.
 
-aplicar_op({put, Clave, Valor, Ts}, Dict) ->
-    case maps:find(Clave, Dict) of
+% Aplica una operacion sobre el diccionario local y devuelve {Respuesta, Ts, NuevoDic}
+aplicar({put, Clave, Valor, Ts}, Dic) ->
+    case maps:find(Clave, Dic) of
         error ->
-            {{res, ok, Ts}, maps:put(Clave, {activo, Valor, Ts}, Dict)};
-        {ok, Entrada} ->
-            OldTs = timestamp_de(Entrada),
-            if
-                Ts > OldTs ->
-                    {{res, ok, Ts}, maps:put(Clave, {activo, Valor, Ts}, Dict)};
-                true ->
-                    {{res, ko, OldTs}, Dict}
-            end
+            {ok, Ts, maps:put(Clave, {activo, Valor, Ts}, Dic)};
+        {ok, {activo, _V, TsActual}} when Ts > TsActual ->
+            {ok, Ts, maps:put(Clave, {activo, Valor, Ts}, Dic)};
+        {ok, {eliminado, TsActual}} when Ts > TsActual ->
+            {ok, Ts, maps:put(Clave, {activo, Valor, Ts}, Dic)};
+        {ok, {activo, _V, TsActual}} ->
+            {ko, TsActual, Dic};
+        {ok, {eliminado, TsActual}} ->
+            {ko, TsActual, Dic}
     end;
 
-aplicar_op({eliminar, Clave, Ts}, Dict) ->
-    case maps:find(Clave, Dict) of
+aplicar({eliminar, Clave, Ts}, Dic) ->
+    case maps:find(Clave, Dic) of
         error ->
-            {{res, notfound, Ts}, maps:put(Clave, {eliminado, Ts}, Dict)};
-        {ok, {eliminado, OldTs}} when Ts > OldTs ->
-            {{res, notfound, Ts}, maps:put(Clave, {eliminado, Ts}, Dict)};
-        {ok, {eliminado, OldTs}} ->
-            {{res, notfound, OldTs}, Dict};
-        {ok, {activo, _Valor, OldTs}} when Ts > OldTs ->
-            {{res, ok, Ts}, maps:put(Clave, {eliminado, Ts}, Dict)};
-        {ok, {activo, _Valor, OldTs}} ->
-            {{res, ko, OldTs}, Dict}
+            {notfound, Ts, maps:put(Clave, {eliminado, Ts}, Dic)};
+        {ok, {eliminado, TsActual}} when Ts > TsActual ->
+            {notfound, Ts, maps:put(Clave, {eliminado, Ts}, Dic)};
+        {ok, {eliminado, TsActual}} ->
+            {notfound, TsActual, Dic};
+        {ok, {activo, _V, TsActual}} when Ts > TsActual ->
+            {ok, Ts, maps:put(Clave, {eliminado, Ts}, Dic)};
+        {ok, {activo, _V, TsActual}} ->
+            {ko, TsActual, Dic}
     end;
 
-aplicar_op({get, Clave}, Dict) ->
-    case maps:find(Clave, Dict) of
-        {ok, {activo, Valor, Ts}} -> {{ok, Valor, Ts}, Dict};
-        {ok, {eliminado, Ts}} -> {{ko, Ts}, Dict};
-        error -> {notfound, Dict}
+aplicar({get, Clave}, Dic) ->
+    case maps:find(Clave, Dic) of
+        {ok, {activo, Valor, Ts}} -> {{ok, Valor, Ts}, Ts, Dic};
+        {ok, {eliminado, Ts}} -> {{ko, Ts}, Ts, Dic};
+        error -> {notfound, sin_ts, Dic}
     end.
 
-timestamp_de({activo, _Valor, Ts}) -> Ts;
-timestamp_de({eliminado, Ts}) -> Ts.
-
-elegir_mejor([Primero | Resto]) ->
-    lists:foldl(fun(X, Mejor) ->
-        case clave_orden(X) > clave_orden(Mejor) of
-            true -> X;
-            false -> Mejor
-        end
-    end, Primero, Resto).
-
-% Ordena por presencia de timestamp, luego valor de timestamp y luego prioridad de estado.
-clave_orden(notfound) -> {0, 0, 0};
-clave_orden({ko, Ts}) -> {1, Ts, 1};
-clave_orden({ok, _Valor, Ts}) -> {1, Ts, 2};
-clave_orden({res, notfound, Ts}) -> {1, Ts, 1};
-clave_orden({res, ko, Ts}) -> {1, Ts, 2};
-clave_orden({res, ok, Ts}) -> {1, Ts, 3}.
-
-formatear_respuesta({res, Estado, _Ts}) -> Estado;
-formatear_respuesta(Otro) -> Otro.
+% Elige el resultado con mayor timestamp; ante empate prioriza ok
+mayor({notfound, sin_ts}, Otro) -> Otro;
+mayor(Mejor, {notfound, sin_ts}) -> Mejor;
+mayor({_Res1, Ts1}, {Res2, Ts2}) when Ts2 > Ts1 -> {Res2, Ts2};
+mayor({Res1, Ts}, {ok, Ts}) when Res1 =/= ok -> {ok, Ts};
+mayor({{ko, Ts}, Ts}, {{ok, V, Ts}, Ts}) -> {{ok, V, Ts}, Ts};
+mayor(Mejor, _Otro) -> Mejor.
