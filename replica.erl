@@ -35,6 +35,10 @@ pedir(Coordinadora, Op, Consistencia) ->
     Coordinadora ! {cliente, Op, Consistencia, self(), Ref},
     receive
         {Ref, Respuesta} -> Respuesta
+    after 6000 ->
+        % Timeout mayor al del recolector (5000 ms) como respaldo por si
+        % se cayo la propia coordinadora y nadie responde nunca.
+        timeout
     end.
 
 % Bucle principal de cada replica; atiende pedidos sin bloquearse esperando acks
